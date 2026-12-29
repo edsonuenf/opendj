@@ -193,6 +193,25 @@ jobs:
         with:
           # Uma imagem nova pode mudar o Visual Studio usado pelo CMake.
           key: ${{ env.IMAGE_VERSION }}
+      # Antes de compilar: se faltar algo, falha em minutos.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: odj
+          sparse-checkout: .github/odj
+          persist-credentials: false
+      - name: Reunir licencas e avisos
+        run: |
+          odj/.github/odj/licencas.ps1 -Destino "$env:RUNNER_TEMP/licencas"
+          Remove-Item odj -Recurse -Force
+          exit 0
+      # So textos: pode sair mesmo sem a distribuicao aprovada.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: licencas-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/licencas/
+          if-no-files-found: error
+          retention-days: 14
       - name: Compilar em Release
         run: |
           # O codigo de saida decide; mensagens em stderr nao interrompem.
@@ -211,6 +230,12 @@ jobs:
         run: |
           scripts/bundle-windows.ps1 target/release/opendj.exe $env:VERSAO
           $feito = "dist/opendj-$env:VERSAO-windows-x64.zip"
+          # O pacote oficial nao leva estes textos; entram em openDJ/licencas.
+          $extra = "$env:RUNNER_TEMP/extra/openDJ"
+          New-Item -ItemType Directory -Force $extra | Out-Null
+          Copy-Item "$env:RUNNER_TEMP/licencas" "$extra/licencas" -Recurse
+          Compress-Archive -Path $extra -DestinationPath $feito -Update
+          $licencas = Get-Content -Raw "$env:RUNNER_TEMP/licencas/RESUMO.json" -Encoding utf8 | ConvertFrom-Json
           $entrega = $env:DISTRIBUICAO_APROVADA -ceq 'sim'
           if ($entrega) { Copy-Item $feito "$env:RUNNER_TEMP/saida/pacote.zip" }
           [ordered]@{
@@ -229,6 +254,8 @@ jobs:
             cargo_lock      = (Get-FileHash Cargo.lock -Algorithm SHA256).Hash.ToLower()
             asio_url        = $env:ASIO_URL
             asio_sha256     = $env:ASIO_OBTIDO
+            componentes     = $licencas.componentes
+            sem_texto_de_licenca = @($licencas.sem_texto)
             pacote_entregue = $entrega
             pacote_sha256   = (Get-FileHash $feito -Algorithm SHA256).Hash.ToLower()
             data_utc        = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')

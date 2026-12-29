@@ -1,0 +1,53 @@
+Additional notices for this build of openDJ
+===========================================
+
+This package comes from a fork of openDJ (https://github.com/edsonuenf/opendj).
+It is not an official openDJ release. The project's own notices are in NOTICE,
+next to openDJ.exe, and are unchanged. FONTE.txt says which source it was built
+from. This folder adds licence texts those notices refer to.
+
+Licences of the package
+-----------------------
+
+openDJ's own source is GPL-2.0-or-later. openDJ.exe also contains parts under
+version 3 only of the GNU GPL (such as rbox and the timecode decoder), Slint
+and Steinberg's ASIO SDK, both used under version 3 of the GPL, and drum
+patterns from mpump under version 3 of the GNU Affero GPL (AGPL-3.0.txt).
+Section 13 of both licences allows that combination.
+
+ASIO
+----
+
+ASIO is a registered trademark of Steinberg Media Technologies GmbH.
+The SDK's licence and the notice its host files require are in asio-sdk.
+
+Parts under the MIT licence
+---------------------------
+
+These are credited in NOTICE or in the source files that use them:
+
+Copyright (c) 2025 Masanari Higashi (Bake'n Deck)
+Copyright (c) 2026 EngineX OS Contributors (EngineX-OS)
+Copyright (c) 2026 payne0420 (djay-pro-autohotcue)
+Copyright (c) 2026 Arlo O'Keeffe (tsaf-parser)
+Copyright (c) 2021-2026 Allen Wittenauer (whats-now-playing)
+Copyright (c) 2026 the ClubCraft authors (ClubCraft)
+Copyright (c) 1994-2024 Lua.org, PUC-Rio (Lua)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
