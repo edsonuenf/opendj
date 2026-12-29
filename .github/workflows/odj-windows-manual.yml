@@ -1,0 +1,585 @@
+name: ODJ Windows (manual)
+
+# Compilacao manual do fork para Windows x64. Nao publica releases.
+#
+# homologacao: Release e testes completos, como o job "windows" do ci.yml.
+# diagnostico: Release e testes direcionados. Nunca vale como homologacao.
+#
+# As duas exigem o ASIO SDK aprovado. Sem a distribuicao aprovada (variaveis
+# abaixo) nao ha homologacao, e nenhum binario sai do runner: neste
+# repositorio publico qualquer pessoa pode baixar os artefatos.
+#
+# O nome do artefato final diz o resultado:
+#   CANDIDATO-HOMOLOGACAO, DIAGNOSTICO, DIAGNOSTICO-SEM-PACOTE,
+#   TESTES-REPROVADOS, TESTES-INCOMPLETOS, PROCEDENCIA-INVALIDA ou
+#   COMPILACAO-NAO-APROVADA.
+# Tudo tem de vir da mesma tentativa: use sempre "Re-run all jobs". Uma
+# reexecucao parcial termina como PROCEDENCIA-INVALIDA.
+on:
+  workflow_dispatch:
+    inputs:
+      modalidade:
+        description: Modalidade da compilacao
+        type: choice
+        options:
+          - homologacao
+          - diagnostico
+        default: homologacao
+      commit:
+        description: Commit a compilar (SHA completo, 40 caracteres)
+        type: string
+        required: true
+        default: 77ccd4ec3414b30094cf9039f64a58bf88905290
+      testes_direcionados:
+        description: Pacotes testados no diagnostico, separados por espaco (vazio = nenhum)
+        type: string
+        default: opendj-engine opendj-waveform
+      cache:
+        description: Usar cache de compilacao (desligado na referencia; exige distribuicao aprovada)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: odj-windows-manual
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  REPOSITORIO: edsonuenf/opendj
+  BRANCH_WORKFLOW: odj/infra-ci-windows
+  COMMIT_REFERENCIA: 77ccd4ec3414b30094cf9039f64a58bf88905290
+  # Branches proprias que podem ser compiladas, separadas por espaco.
+  BRANCHES_PERMITIDAS: odj/infra-ci-windows
+  # O compilador da versao experimental atual.
+  RUST_VERSAO: "1.100.1"
+  ASIO_URL: https://download.steinberg.net/sdk_downloads/ASIO-SDK_2.3.5_2026-12-10.zip
+  # Preencher so depois de aprovar o arquivo. Vazio impede qualquer compilacao.
+  ASIO_SHA256: ""
+  # "sim" so depois de resolvidas as licencas: libera binarios e cache.
+  DISTRIBUICAO_APROVADA: "nao"
+  MODALIDADE: ${{ inputs.modalidade }}
+  # Os testes obrigatorios da homologacao: "grupo: comando".
+  COMANDOS_HOMOLOGACAO: |
+    clippy: cargo clippy --locked --workspace --exclude opendj --exclude opendj-ui --all-targets -- -D warnings
+    clippy: cargo clippy --locked -p opendj --all-targets -j1 -- -D warnings
+    geral: cargo test --locked --no-fail-fast --workspace --exclude opendj --exclude opendj-ui
+    geral: cargo test --locked --no-fail-fast -p opendj-plugin-host --features pd
+    app: cargo test --locked --no-fail-fast -p opendj -j1
+  CARGO_TERM_COLOR: never
+
+jobs:
+  preparar:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 15
+    outputs:
+      commit: ${{ steps.dados.outputs.commit }}
+      versao: ${{ steps.dados.outputs.versao }}
+      grupos: ${{ steps.dados.outputs.grupos }}
+      plano: ${{ steps.dados.outputs.plano }}
+      tentativa: ${{ steps.dados.outputs.tentativa }}
+    steps:
+      - name: Validar as entradas
+        env:
+          COMMIT: ${{ inputs.commit }}
+          DIRECIONADOS: ${{ inputs.testes_direcionados }}
+        run: |
+          if ($env:GITHUB_REPOSITORY -ne $env:REPOSITORIO) { throw "Repositorio inesperado: $env:GITHUB_REPOSITORY" }
+          if ($env:GITHUB_REF -cne "refs/heads/$env:BRANCH_WORKFLOW") { throw "Execute a partir de $env:BRANCH_WORKFLOW." }
+          if ($env:COMMIT -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Informe o SHA completo do commit.' }
+          if ($env:DIRECIONADOS -cnotmatch '\A([a-z0-9-]+( [a-z0-9-]+)*)?\z') { throw 'Lista de pacotes invalida.' }
+          if ($env:ASIO_SHA256 -and $env:ASIO_SHA256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'ASIO_SHA256 invalido.' }
+          if (-not $env:ASIO_SHA256) { throw 'Compilacao bloqueada: o ASIO SDK nao tem hash aprovado.' }
+          if ($env:MODALIDADE -eq 'homologacao') {
+            if ($env:DISTRIBUICAO_APROVADA -cne 'sim') { throw 'Homologacao bloqueada: a distribuicao publica do pacote nao foi aprovada.' }
+          } elseif ($env:MODALIDADE -ne 'diagnostico') { throw 'Modalidade invalida.' }
+          exit 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Conferir o commit e montar o plano
+        id: dados
+        env:
+          COMMIT: ${{ inputs.commit }}
+          DIRECIONADOS: ${{ inputs.testes_direcionados }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Test-Ancestral($a, $b) {
+            git merge-base --is-ancestor $a $b
+            if ($LASTEXITCODE -gt 1 -or $null -eq $LASTEXITCODE) { throw "git nao conseguiu comparar $a e $b" }
+            $LASTEXITCODE -eq 0
+          }
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -or $head -ne $env:COMMIT) { throw "Commit obtido: $head" }
+          # Passam o commit de referencia e os commits proprios. Os da main
+          # herdada posteriores a referencia nao passam, nem os de outros forks.
+          if ($head -ne $env:COMMIT_REFERENCIA) {
+            if (-not (Test-Ancestral $env:COMMIT_REFERENCIA $head)) { throw 'O commit nao descende da referencia.' }
+            if (Test-Ancestral $head 'refs/remotes/origin/main') { throw 'O commit pertence a main herdada, nao a uma branch propria.' }
+            $dona = @($env:BRANCHES_PERMITIDAS.Split(' ') | Where-Object { Test-Ancestral $head "refs/remotes/origin/$_" })
+            if (-not $dona.Count) { throw 'O commit nao esta em uma branch propria permitida.' }
+          }
+          $versao = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          # A lista oficial de comandos. Os testes executam esta lista e o
+          # classificador exige cada item dela.
+          $plano = @(
+            if ($env:MODALIDADE -eq 'homologacao') {
+              $itens = @($env:COMANDOS_HOMOLOGACAO.Trim() -split '\r?\n' | ForEach-Object { , ($_ -split ': ', 2) })
+              foreach ($g in 'clippy', 'geral', 'app') {
+                [ordered]@{ grupo = $g; comandos = @($itens | Where-Object { $_[0] -ceq $g } | ForEach-Object { $_[1] }) }
+              }
+            } elseif ($env:DIRECIONADOS) {
+              $pacotes = ($env:DIRECIONADOS.Split(' ') | ForEach-Object { "-p $_" }) -join ' '
+              [ordered]@{ grupo = 'direcionado'; comandos = @("cargo test --locked --no-fail-fast $pacotes") }
+            }
+          )
+          $grupos = ConvertTo-Json -Compress -InputObject @($plano | ForEach-Object { $_.grupo })
+          $planoJson = ConvertTo-Json -Compress -Depth 5 -InputObject $plano
+          "commit=$head", "versao=$versao", "grupos=$grupos", "plano=$planoJson", "tentativa=$env:GITHUB_RUN_ATTEMPT" |
+            Add-Content $env:GITHUB_OUTPUT
+          exit 0
+
+  compilar:
+    needs: preparar
+    runs-on: windows-2025-vs2026
+    # As compilacoes oficiais observadas levaram de 37 a 82 minutos.
+    timeout-minutes: 180
+    env:
+      COMMIT: ${{ needs.preparar.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preparar.outputs.commit }}
+          persist-credentials: false
+      - name: Conferir o commit obtido
+        run: |
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -or $head -cne $env:COMMIT) { throw "Commit obtido: $head" }
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/logs", "$env:RUNNER_TEMP/saida" | Out-Null
+          "COMMIT_OBTIDO=$head", "IMAGE_VERSION=$env:ImageVersion" | Add-Content $env:GITHUB_ENV
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.RUST_VERSAO }}
+      - name: Obter e conferir o ASIO SDK
+        run: |
+          $zip = "$env:RUNNER_TEMP/odj-asio.zip"
+          Invoke-WebRequest $env:ASIO_URL -OutFile $zip
+          $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          Write-Host "ASIO SDK: SHA-256 $sha"
+          if (-not $env:ASIO_SHA256 -or $sha -cne $env:ASIO_SHA256) { throw 'O ASIO SDK nao tem o hash aprovado.' }
+          "ASIO_ZIP=$zip", "ASIO_OBTIDO=$sha" | Add-Content $env:GITHUB_ENV
+      # O script do projeto baixa de um endereco que muda de conteudo. Esta
+      # funcao entrega a ele o arquivo ja conferido, antes da extracao.
+      - name: Extrair o ASIO SDK conferido
+        run: |
+          function Invoke-WebRequest {
+            param([Parameter(Position = 0)] [string] $Uri, [string] $OutFile)
+            if ($Uri -cne 'https://www.steinberg.net/asiosdk') { throw "Download inesperado: $Uri" }
+            Copy-Item -LiteralPath $env:ASIO_ZIP -Destination $OutFile
+          }
+          scripts/asio-sdk.ps1
+          $usado = (Get-FileHash "$env:RUNNER_TEMP/asiosdk.zip" -Algorithm SHA256).Hash.ToLower()
+          if ($usado -cne $env:ASIO_OBTIDO) { throw 'O script nao usou o ASIO SDK conferido.' }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        # O cache guarda partes compiladas e pode ser lido por pull requests.
+        if: inputs.cache && env.DISTRIBUICAO_APROVADA == 'sim'
+        with:
+          # Uma imagem nova pode mudar o Visual Studio usado pelo CMake.
+          key: ${{ env.IMAGE_VERSION }}
+      - name: Compilar em Release
+        run: |
+          # O codigo de saida decide; mensagens em stderr nao interrompem.
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $global:LASTEXITCODE = $null
+          cargo build --release --locked -p opendj -p opendj-plugin-host -p opendj-studio --features opendj/pd,opendj-plugin-host/pd 2>&1 |
+            Tee-Object -FilePath "$env:RUNNER_TEMP/logs/compilacao.log"
+          $codigo = $LASTEXITCODE
+          if ($null -eq $codigo) { Write-Host '::error::cargo nao foi iniciado'; exit 1 }
+          exit $codigo
+      # O script tambem gera o instalador, que nao e aproveitado.
+      - name: Empacotar a versao portatil
+        env:
+          VERSAO: ${{ needs.preparar.outputs.versao }}
+        run: |
+          scripts/bundle-windows.ps1 target/release/opendj.exe $env:VERSAO
+          $feito = "dist/opendj-$env:VERSAO-windows-x64.zip"
+          $entrega = $env:DISTRIBUICAO_APROVADA -ceq 'sim'
+          if ($entrega) { Copy-Item $feito "$env:RUNNER_TEMP/saida/pacote.zip" }
+          [ordered]@{
+            repositorio     = $env:GITHUB_REPOSITORY
+            workflow        = $env:GITHUB_WORKFLOW_REF
+            workflow_sha    = $env:GITHUB_WORKFLOW_SHA
+            run_id          = $env:GITHUB_RUN_ID
+            run_attempt     = $env:GITHUB_RUN_ATTEMPT
+            commit          = $env:COMMIT_OBTIDO
+            perfil          = 'release'
+            arquitetura     = 'x86_64-pc-windows-msvc'
+            rustc           = (rustc -Vv) -join '; '
+            cache           = $${{ inputs.cache }}
+            runner_nome     = 'windows-2025-vs2026'
+            runner_imagem   = "$env:ImageOS $env:ImageVersion"
+            cargo_lock      = (Get-FileHash Cargo.lock -Algorithm SHA256).Hash.ToLower()
+            asio_url        = $env:ASIO_URL
+            asio_sha256     = $env:ASIO_OBTIDO
+            pacote_entregue = $entrega
+            pacote_sha256   = (Get-FileHash $feito -Algorithm SHA256).Hash.ToLower()
+            data_utc        = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+          } | ConvertTo-Json | Set-Content "$env:RUNNER_TEMP/saida/compilacao.json" -Encoding utf8
+          exit 0
+      # Todo artefato e publico, inclusive o intermediario.
+      - name: Barrar binarios sem distribuicao aprovada
+        run: |
+          $extras = @(Get-ChildItem "$env:RUNNER_TEMP/saida" -Recurse -File -Force | Where-Object { $_.Name -cne 'compilacao.json' })
+          if ($env:DISTRIBUICAO_APROVADA -cne 'sim' -and $extras.Count) { throw "Envio barrado: $($extras.Name -join ', ')" }
+          exit 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: intermediario-NAO-USAR-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/saida/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: logs-compilacao-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/logs/*.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  testar:
+    needs: preparar
+    if: needs.preparar.outputs.grupos != '[]'
+    runs-on: windows-2025-vs2026
+    # O job oficial faz tudo em sequencia em 130 a 158 minutos, com cache.
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        grupo: ${{ fromJSON(needs.preparar.outputs.grupos) }}
+    env:
+      COMMIT: ${{ needs.preparar.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preparar.outputs.commit }}
+          persist-credentials: false
+      - name: Conferir o commit obtido
+        run: |
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -or $head -cne $env:COMMIT) { throw "Commit obtido: $head" }
+          "COMMIT_OBTIDO=$head", "IMAGE_VERSION=$env:ImageVersion" | Add-Content $env:GITHUB_ENV
+      # Compilar os testes do aplicativo precisa de mais memoria que a do runner.
+      - uses: al-cheb/configure-pagefile-action@a3b6ebd6b634da88790d9c58d4b37a7f4a7b8708 # v1.4
+        with:
+          minimum-size: 16GB
+          maximum-size: 32GB
+          disk-root: "D:"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.RUST_VERSAO }}
+          components: clippy
+      - name: Obter e conferir o ASIO SDK
+        run: |
+          $zip = "$env:RUNNER_TEMP/odj-asio.zip"
+          Invoke-WebRequest $env:ASIO_URL -OutFile $zip
+          $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          Write-Host "ASIO SDK: SHA-256 $sha"
+          if (-not $env:ASIO_SHA256 -or $sha -cne $env:ASIO_SHA256) { throw 'O ASIO SDK nao tem o hash aprovado.' }
+          "ASIO_ZIP=$zip", "ASIO_OBTIDO=$sha" | Add-Content $env:GITHUB_ENV
+      - name: Extrair o ASIO SDK conferido
+        run: |
+          function Invoke-WebRequest {
+            param([Parameter(Position = 0)] [string] $Uri, [string] $OutFile)
+            if ($Uri -cne 'https://www.steinberg.net/asiosdk') { throw "Download inesperado: $Uri" }
+            Copy-Item -LiteralPath $env:ASIO_ZIP -Destination $OutFile
+          }
+          scripts/asio-sdk.ps1
+          $usado = (Get-FileHash "$env:RUNNER_TEMP/asiosdk.zip" -Algorithm SHA256).Hash.ToLower()
+          if ($usado -cne $env:ASIO_OBTIDO) { throw 'O script nao usou o ASIO SDK conferido.' }
+      - name: Compilador de shaders do DirectX
+        run: |
+          (& scripts/find-dxc.ps1) | Add-Content $env:GITHUB_PATH
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        # O cache guarda partes compiladas e pode ser lido por pull requests.
+        if: inputs.cache && env.DISTRIBUICAO_APROVADA == 'sim'
+        with:
+          key: ${{ matrix.grupo }}-${{ env.IMAGE_VERSION }}
+      # Cada comando comeca como "nao_executado" e so vira "aprovado" com
+      # codigo 0 e log coerente. Um corte no meio fica "interrompido". Uma
+      # reprovacao nao impede os comandos seguintes.
+      - name: Executar o grupo de testes
+        env:
+          GRUPO: ${{ matrix.grupo }}
+          PLANO: ${{ needs.preparar.outputs.plano }}
+        run: |
+          $pasta = "$env:RUNNER_TEMP/testes"
+          New-Item -ItemType Directory -Force $pasta | Out-Null
+          $item = @($env:PLANO | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_.grupo -ceq $env:GRUPO })
+          if ($item.Count -ne 1) { throw "Grupo ausente do plano: $env:GRUPO" }
+          $lista = @($item[0].comandos | ForEach-Object {
+            [pscustomobject]@{ comando = $_; resultado = 'nao_executado'; codigo = $null; passaram = 0; falharam = 0; ignorados = 0 }
+          })
+          function Save-Resultado {
+            ConvertTo-Json -Depth 4 -InputObject ([ordered]@{
+              repositorio  = $env:GITHUB_REPOSITORY
+              workflow     = $env:GITHUB_WORKFLOW_REF
+              workflow_sha = $env:GITHUB_WORKFLOW_SHA
+              run_id       = $env:GITHUB_RUN_ID
+              run_attempt  = $env:GITHUB_RUN_ATTEMPT
+              commit       = $env:COMMIT_OBTIDO
+              grupo        = $env:GRUPO
+              asio_sha256  = $env:ASIO_OBTIDO
+              comandos     = $lista
+            }) | Set-Content "$pasta/resultado-$env:GRUPO.json" -Encoding utf8
+          }
+          Save-Resultado
+          # O codigo de saida decide; mensagens em stderr nao interrompem.
+          $PSNativeCommandUseErrorActionPreference = $false
+          $i = 0
+          foreach ($t in $lista) {
+            $i++
+            $t.resultado = 'interrompido'
+            Save-Resultado
+            $log = "$pasta/$env:GRUPO-$i.log"
+            $argumentos = @($t.comando.Split(' ') | Select-Object -Skip 1)
+            Write-Host "::group::$($t.comando)"
+            $global:LASTEXITCODE = $null
+            $ErrorActionPreference = 'Continue'
+            & cargo $argumentos 2>&1 | Tee-Object -FilePath $log
+            $t.codigo = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            Write-Host '::endgroup::'
+            $linhas = @(if (Test-Path $log) { Select-String -Path $log -Pattern 'test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored' })
+            foreach ($m in $linhas) {
+              $t.passaram += [int]$m.Matches[0].Groups[1].Value
+              $t.falharam += [int]$m.Matches[0].Groups[2].Value
+              $t.ignorados += [int]$m.Matches[0].Groups[3].Value
+            }
+            # Sem codigo, sem log ou sem nenhum resultado de teste, nao aprova.
+            $coerente = $null -ne $t.codigo -and (Test-Path $log) -and $t.falharam -eq 0 -and
+              ($argumentos[0] -ne 'test' -or $t.passaram -gt 0)
+            $t.resultado = if ($t.codigo -eq 0 -and $coerente) { 'aprovado' } else { 'reprovado' }
+            Save-Resultado
+          }
+          if (@($lista | Where-Object { $_.resultado -ne 'aprovado' }).Count) { exit 1 }
+          exit 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: resultado-testes-${{ matrix.grupo }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/testes/*.json
+            ${{ runner.temp }}/testes/*.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Espera a compilacao e todos os testes, e so entao da nome ao pacote.
+  classificar:
+    needs: [preparar, compilar, testar]
+    if: always() && needs.preparar.result == 'success'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    steps:
+      # Sem estes arquivos nada e aprovado; por isso a falta nao para o job.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        continue-on-error: true
+        with:
+          pattern: resultado-testes-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/testes
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.compilar.result == 'success'
+        continue-on-error: true
+        with:
+          name: intermediario-NAO-USAR-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pacote
+      - name: Classificar e gerar o manifesto
+        id: final
+        env:
+          COMMIT: ${{ needs.preparar.outputs.commit }}
+          VERSAO: ${{ needs.preparar.outputs.versao }}
+          PLANO: ${{ needs.preparar.outputs.plano }}
+          TENTATIVA_PREPARAR: ${{ needs.preparar.outputs.tentativa }}
+          R_COMPILAR: ${{ needs.compilar.result }}
+          R_TESTAR: ${{ needs.testar.result }}
+        run: |
+          $temp = $env:RUNNER_TEMP
+          $saida = "$temp/final"
+          New-Item -ItemType Directory -Force $saida | Out-Null
+          # Procedencia errada invalida tudo; falta de teste so impede aprovar.
+          $procedencia = [Collections.Generic.List[string]]::new()
+          $faltas = [Collections.Generic.List[string]]::new()
+
+          function Read-Json($arquivo) {
+            try { $j = Get-Content -Raw -LiteralPath $arquivo -Encoding utf8 | ConvertFrom-Json } catch { $j = $null }
+            if ($null -eq $j) { $procedencia.Add("JSON invalido: $(Split-Path $arquivo -Leaf)") }
+            $j
+          }
+          function Test-Origem($j, $nome) {
+            $esperado = [ordered]@{
+              repositorio  = $env:GITHUB_REPOSITORY
+              workflow     = $env:GITHUB_WORKFLOW_REF
+              workflow_sha = $env:GITHUB_WORKFLOW_SHA
+              run_id       = $env:GITHUB_RUN_ID
+              run_attempt  = $env:GITHUB_RUN_ATTEMPT
+              commit       = $env:COMMIT
+            }
+            foreach ($c in $esperado.Keys) {
+              if (-not $esperado[$c] -or "$($j.$c)" -cne $esperado[$c]) { $procedencia.Add("${nome}: $c nao confere") }
+            }
+          }
+
+          if ($env:TENTATIVA_PREPARAR -cne $env:GITHUB_RUN_ATTEMPT) {
+            $procedencia.Add('reexecucao parcial: use "Re-run all jobs"')
+          }
+
+          $compilacao = switch ($env:R_COMPILAR) { 'success' { 'aprovada' } 'failure' { 'reprovada' } default { 'nao_concluida' } }
+          $dados = $null
+          $origem = "$temp/pacote/pacote.zip"
+          if ($compilacao -eq 'aprovada') {
+            if (Test-Path "$temp/pacote/compilacao.json") { $dados = Read-Json "$temp/pacote/compilacao.json" }
+            else { $procedencia.Add('compilacao sem registro nesta tentativa') }
+            if ($dados) {
+              Test-Origem $dados 'compilacao'
+              if ($dados.pacote_entregue -eq $true) {
+                if (-not (Test-Path $origem)) { $procedencia.Add('pacote ausente') }
+                elseif ((Get-FileHash $origem -Algorithm SHA256).Hash.ToLower() -cne $dados.pacote_sha256) { $procedencia.Add('pacote com hash divergente') }
+              } elseif (Test-Path $origem) { $procedencia.Add('pacote inesperado') }
+            }
+          }
+          # Nao basta o que a compilacao declara: a aprovacao e conferida aqui.
+          $sdkAprovado = $dados -and $env:ASIO_SHA256 -and $dados.asio_sha256 -ceq $env:ASIO_SHA256
+          if ($dados -and -not $sdkAprovado) { $procedencia.Add('ASIO SDK diferente do aprovado') }
+          $distribuicao = $env:DISTRIBUICAO_APROVADA -ceq 'sim'
+          if (-not $distribuicao -and (($dados -and $dados.pacote_entregue -ne $false) -or (Test-Path $origem))) {
+            $procedencia.Add('binario recebido sem distribuicao aprovada')
+          }
+          $entrega = $distribuicao -and $dados -and $dados.pacote_entregue -eq $true
+
+          $plano = @(if ($env:PLANO) { $env:PLANO | ConvertFrom-Json | ForEach-Object { $_ } })
+          if ($env:MODALIDADE -eq 'homologacao') {
+            $exigidos = @("$env:COMANDOS_HOMOLOGACAO".Trim() -split '\r?\n')
+            $previstos = @(foreach ($p in $plano) { foreach ($c in $p.comandos) { "$($p.grupo): $c" } })
+            $grupos = @($plano | ForEach-Object { $_.grupo }) -join ' '
+            if ($exigidos.Count -ne 5 -or $grupos -cne 'clippy geral app' -or ($previstos -join "`n") -cne ($exigidos -join "`n")) {
+              $procedencia.Add('plano de homologacao diferente dos cinco comandos exigidos')
+            }
+          }
+          $detalhes = [Collections.Generic.List[object]]::new()
+          if (Test-Path "$temp/testes") {
+            foreach ($a in Get-ChildItem "$temp/testes" -Recurse -File -Filter 'resultado-*.json') {
+              $j = Read-Json $a.FullName
+              if ($j) {
+                Test-Origem $j $a.Name
+                if (@($plano | Where-Object { $_.grupo -ceq $j.grupo }).Count -ne 1) { $procedencia.Add("grupo inesperado: $($j.grupo)") }
+                if ($dados -and $j.asio_sha256 -cne $dados.asio_sha256) { $procedencia.Add("$($a.Name): ASIO SDK diferente do usado na compilacao") }
+                $detalhes.Add($j)
+              }
+            }
+          }
+          $res = @(foreach ($p in $plano) {
+            $j = @($detalhes | Where-Object { $_.grupo -ceq $p.grupo })
+            if ($j.Count -gt 1) { $procedencia.Add("grupo repetido: $($p.grupo)") }
+            if (-not $j.Count) { $faltas.Add("grupo ausente: $($p.grupo)") }
+            $feitos = @($j | ForEach-Object { $_.comandos } | Where-Object { $_ })
+            foreach ($c in $p.comandos) {
+              $r = @($feitos | Where-Object { $_.comando -ceq $c })
+              if ($r.Count -eq 1) {
+                $r[0].resultado
+                if ($r[0].resultado -ceq 'aprovado' -and ($r[0].codigo -isnot [ValueType] -or $r[0].codigo -ne 0 -or $r[0].falharam -ne 0 -or
+                    ($c -clike 'cargo test *' -and -not ($r[0].passaram -gt 0)))) {
+                  $procedencia.Add("resultado incoerente: $c")
+                }
+              } else {
+                if ($j.Count) { $faltas.Add("comando ausente ou repetido: $c") }
+                'nao_executado'
+              }
+            }
+            foreach ($x in $feitos) { if ($p.comandos -cnotcontains $x.comando) { $procedencia.Add("comando fora do plano: $($x.comando)") } }
+          })
+          $ok = @($res | Where-Object { $_ -ceq 'aprovado' }).Count
+          $testes = if (-not $res.Count) { 'nao_executados' }
+            elseif ($res -ccontains 'reprovado') { 'reprovados' }
+            elseif ($ok -eq $res.Count -and -not $faltas.Count -and $env:R_TESTAR -eq 'success') { 'aprovados' }
+            elseif ($ok -or $res -ccontains 'interrompido') { 'parcialmente_executados' }
+            else { 'nao_executados' }
+
+          $classe = if ($compilacao -ne 'aprovada') { 'COMPILACAO-NAO-APROVADA' }
+            elseif ($procedencia.Count) { 'PROCEDENCIA-INVALIDA' }
+            elseif ($testes -eq 'reprovados') { 'TESTES-REPROVADOS' }
+            elseif ($res.Count -and $testes -ne 'aprovados') { 'TESTES-INCOMPLETOS' }
+            elseif ($env:MODALIDADE -eq 'diagnostico') { if ($entrega) { 'DIAGNOSTICO' } else { 'DIAGNOSTICO-SEM-PACOTE' } }
+            elseif ($env:MODALIDADE -eq 'homologacao' -and $testes -eq 'aprovados' -and $sdkAprovado -and $entrega) { 'CANDIDATO-HOMOLOGACAO' }
+            else { 'TESTES-INCOMPLETOS' }
+          $nome = "odj-$env:VERSAO-$($env:COMMIT.Substring(0, 8))-r$env:GITHUB_RUN_NUMBER.$env:GITHUB_RUN_ATTEMPT-$classe-windows-x64"
+
+          $pacote = $null
+          $arquivos = @()
+          if ($entrega -and $classe -notin 'COMPILACAO-NAO-APROVADA', 'PROCEDENCIA-INVALIDA') {
+            $zip = "$saida/$nome.zip"
+            Copy-Item $origem $zip
+            $pacote = [ordered]@{ nome = "$nome.zip"; bytes = (Get-Item $zip).Length; sha256 = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() }
+            Expand-Archive $zip -DestinationPath "$temp/conferencia"
+            $raiz = (Resolve-Path "$temp/conferencia").Path
+            $arquivos = @(Get-ChildItem $raiz -Recurse -File -Force | Sort-Object FullName | ForEach-Object {
+              [ordered]@{
+                caminho = $_.FullName.Substring($raiz.Length + 1).Replace('\', '/')
+                bytes   = $_.Length
+                sha256  = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+              }
+            })
+          }
+          [ordered]@{
+            classificacao           = $classe
+            elegivel_homologacao    = ($classe -ceq 'CANDIDATO-HOMOLOGACAO')
+            modalidade              = $env:MODALIDADE
+            resultado_compilacao    = $compilacao
+            resultado_testes        = $testes
+            problemas_procedencia   = @($procedencia)
+            testes_ausentes         = @($faltas)
+            repositorio             = $env:GITHUB_REPOSITORY
+            workflow                = $env:GITHUB_WORKFLOW_REF
+            workflow_sha            = $env:GITHUB_WORKFLOW_SHA
+            branch_workflow         = $env:GITHUB_REF_NAME
+            run_id                  = $env:GITHUB_RUN_ID
+            run_attempt             = $env:GITHUB_RUN_ATTEMPT
+            execucao                = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+            distribuicao_aprovada   = $distribuicao
+            commit_compilado        = $env:COMMIT
+            commit_referencia       = $env:COMMIT_REFERENCIA
+            codigo_fonte            = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/tree/$env:COMMIT"
+            versao                  = $env:VERSAO
+            compilacao              = $dados
+            testes                  = @($detalhes)
+            pacote                  = $pacote
+            total_arquivos          = $arquivos.Count
+            arquivos                = $arquivos
+          } | ConvertTo-Json -Depth 8 | Set-Content "$saida/MANIFESTO.json" -Encoding utf8
+          $extras = @(Get-ChildItem $saida -Recurse -File -Force | Where-Object { $_.Name -cne 'MANIFESTO.json' })
+          if (-not $distribuicao -and $extras.Count) { throw "Envio barrado: $($extras.Name -join ', ')" }
+          "classe=$classe", "nome=$nome" | Add-Content $env:GITHUB_OUTPUT
+          @("## $classe", '', "- Compilacao: $compilacao", "- Testes: $testes", "- Commit: $env:COMMIT", "- Artefato: $nome") +
+            @($procedencia | ForEach-Object { "- Procedencia: $_" }) + @($faltas | ForEach-Object { "- Falta: $_" }) |
+            Add-Content $env:GITHUB_STEP_SUMMARY
+          exit 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ steps.final.outputs.nome }}
+          path: ${{ runner.temp }}/final/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+      - name: Resultado da execucao
+        env:
+          CLASSE: ${{ steps.final.outputs.classe }}
+        run: |
+          if ($env:CLASSE -cnotin 'CANDIDATO-HOMOLOGACAO', 'DIAGNOSTICO', 'DIAGNOSTICO-SEM-PACOTE') { throw "Resultado nao aprovado: $env:CLASSE" }
+          exit 0
