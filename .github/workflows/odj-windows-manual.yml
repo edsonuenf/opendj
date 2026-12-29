@@ -2,16 +2,16 @@ name: ODJ Windows (manual)
 
 # Compilacao manual do fork para Windows x64. Nao publica releases.
 #
-# homologacao: Release e testes completos, como o job "windows" do ci.yml.
-# diagnostico: Release e testes direcionados. Nunca vale como homologacao.
+# diagnostico: Release e testes, so com relatorios. Nenhum binario sai do
+#   runner e o resultado nunca vale como homologacao.
+# homologacao: Release e testes completos, como o job "windows" do ci.yml,
+#   com o pacote. Exige a distribuicao aprovada e nenhuma pendencia de
+#   licenca: neste repositorio publico qualquer pessoa baixa os artefatos.
 #
-# As duas exigem o ASIO SDK aprovado. Sem a distribuicao aprovada (variaveis
-# abaixo) nao ha homologacao, e nenhum binario sai do runner: neste
-# repositorio publico qualquer pessoa pode baixar os artefatos.
-#
-# O nome do artefato final diz o resultado:
-#   CANDIDATO-HOMOLOGACAO, DIAGNOSTICO, DIAGNOSTICO-SEM-PACOTE,
-#   TESTES-REPROVADOS, TESTES-INCOMPLETOS, PROCEDENCIA-INVALIDA ou
+# As duas exigem o ASIO SDK aprovado. O nome do artefato final diz o
+# resultado:
+#   CANDIDATO-HOMOLOGACAO, DIAGNOSTICO-SEM-PACOTE, TESTES-REPROVADOS,
+#   TESTES-INCOMPLETOS, LICENCAS-PENDENTES, PROCEDENCIA-INVALIDA ou
 #   COMPILACAO-NAO-APROVADA.
 # Tudo tem de vir da mesma tentativa: use sempre "Re-run all jobs". Uma
 # reexecucao parcial termina como PROCEDENCIA-INVALIDA.
@@ -22,20 +22,20 @@ on:
         description: Modalidade da compilacao
         type: choice
         options:
-          - homologacao
           - diagnostico
-        default: homologacao
+          - homologacao
+        default: diagnostico
       commit:
         description: Commit a compilar (SHA completo, 40 caracteres)
         type: string
         required: true
         default: 77ccd4ec3414b30094cf9039f64a58bf88905290
       testes_direcionados:
-        description: Pacotes testados no diagnostico, separados por espaco (vazio = nenhum)
+        description: Testes do diagnostico - "completo", ou pacotes separados por espaco (vazio = nenhum)
         type: string
-        default: opendj-engine opendj-waveform
+        default: completo
       cache:
-        description: Usar cache de compilacao (desligado na referencia; exige distribuicao aprovada)
+        description: Usar cache de compilacao (so na homologacao; desligado na referencia)
         type: boolean
         default: false
 
@@ -59,10 +59,18 @@ env:
   # O compilador da versao experimental atual.
   RUST_VERSAO: "1.100.1"
   ASIO_URL: https://download.steinberg.net/sdk_downloads/ASIO-SDK_2.3.5_2026-12-10.zip
-  # Preencher so depois de aprovar o arquivo. Vazio impede qualquer compilacao.
-  ASIO_SHA256: ""
+  # Hash do arquivo aprovado em 2026-12-29: referencia interna deste fork. A
+  # Steinberg nao publica checksum nem assinatura. Vazio impede compilar.
+  ASIO_SHA256: ef5c3d2d6ce0ee83adfd90dad9fc1c77a7e0e82e46218312ff610919503d8da6
   # "sim" so depois de resolvidas as licencas: libera binarios e cache.
   DISTRIBUICAO_APROVADA: "nao"
+  # Uma por linha. Enquanto houver alguma, "sim" acima e recusado. Apagar uma
+  # linha so com a solucao documentada.
+  PENDENCIAS_LICENCA: |
+    arquivos da Microsoft no ASIO SDK: combase.cpp, combase.h, dllentry.cpp e wxdebug.h
+    dxcompiler.dll e dxil.dll copiadas do Windows SDK
+    acesso ao codigo-fonte nas paginas remotas (AGPL-3.0, secao 13)
+    codigo-fonte correspondente completo do pacote
   MODALIDADE: ${{ inputs.modalidade }}
   # Os testes obrigatorios da homologacao: "grupo: comando".
   COMANDOS_HOMOLOGACAO: |
@@ -95,6 +103,7 @@ jobs:
           if ($env:DIRECIONADOS -cnotmatch '\A([a-z0-9-]+( [a-z0-9-]+)*)?\z') { throw 'Lista de pacotes invalida.' }
           if ($env:ASIO_SHA256 -and $env:ASIO_SHA256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'ASIO_SHA256 invalido.' }
           if (-not $env:ASIO_SHA256) { throw 'Compilacao bloqueada: o ASIO SDK nao tem hash aprovado.' }
+          if ($env:DISTRIBUICAO_APROVADA -ceq 'sim' -and "$env:PENDENCIAS_LICENCA".Trim()) { throw 'Distribuicao bloqueada: ha pendencias de licenca.' }
           if ($env:MODALIDADE -eq 'homologacao') {
             if ($env:DISTRIBUICAO_APROVADA -cne 'sim') { throw 'Homologacao bloqueada: a distribuicao publica do pacote nao foi aprovada.' }
           } elseif ($env:MODALIDADE -ne 'diagnostico') { throw 'Modalidade invalida.' }
@@ -130,7 +139,7 @@ jobs:
           # A lista oficial de comandos. Os testes executam esta lista e o
           # classificador exige cada item dela.
           $plano = @(
-            if ($env:MODALIDADE -eq 'homologacao') {
+            if ($env:MODALIDADE -eq 'homologacao' -or $env:DIRECIONADOS -ceq 'completo') {
               $itens = @($env:COMANDOS_HOMOLOGACAO.Trim() -split '\r?\n' | ForEach-Object { , ($_ -split ': ', 2) })
               foreach ($g in 'clippy', 'geral', 'app') {
                 [ordered]@{ grupo = $g; comandos = @($itens | Where-Object { $_[0] -ceq $g } | ForEach-Object { $_[1] }) }
@@ -189,7 +198,7 @@ jobs:
           if ($usado -cne $env:ASIO_OBTIDO) { throw 'O script nao usou o ASIO SDK conferido.' }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         # O cache guarda partes compiladas e pode ser lido por pull requests.
-        if: inputs.cache && env.DISTRIBUICAO_APROVADA == 'sim'
+        if: inputs.cache && inputs.modalidade == 'homologacao' && env.DISTRIBUICAO_APROVADA == 'sim'
         with:
           # Uma imagem nova pode mudar o Visual Studio usado pelo CMake.
           key: ${{ env.IMAGE_VERSION }}
@@ -204,8 +213,13 @@ jobs:
         run: |
           odj/.github/odj/licencas.ps1 -Destino "$env:RUNNER_TEMP/licencas"
           Remove-Item odj -Recurse -Force
+          $sem = @((Get-Content -Raw "$env:RUNNER_TEMP/licencas/RESUMO.json" -Encoding utf8 | ConvertFrom-Json).sem_texto_no_pacote)
+          if ($sem.Count) {
+            Write-Host "::warning::Crates do pacote sem texto de licenca: $($sem -join ', ')"
+            if ($env:DISTRIBUICAO_APROVADA -ceq 'sim') { throw 'Distribuicao bloqueada: falta texto de licenca obrigatorio.' }
+          }
           exit 0
-      # So textos: pode sair mesmo sem a distribuicao aprovada.
+      # So textos (o script recusa outra coisa): sai mesmo sem distribuicao.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: licencas-${{ github.run_id }}-${{ github.run_attempt }}
@@ -218,11 +232,36 @@ jobs:
           $ErrorActionPreference = 'Continue'
           $PSNativeCommandUseErrorActionPreference = $false
           $global:LASTEXITCODE = $null
+          # Mapa do linker, para saber o que do ASIO SDK entra nos executaveis.
+          # LINK so acrescenta a opcao; os comandos do cargo nao mudam.
+          if ($env:MODALIDADE -ceq 'diagnostico') { $env:LINK = '/MAP' }
           cargo build --release --locked -p opendj -p opendj-plugin-host -p opendj-studio --features opendj/pd,opendj-plugin-host/pd 2>&1 |
             Tee-Object -FilePath "$env:RUNNER_TEMP/logs/compilacao.log"
           $codigo = $LASTEXITCODE
           if ($null -eq $codigo) { Write-Host '::error::cargo nao foi iniciado'; exit 1 }
           exit $codigo
+      # Relatorio de texto. Os mapas e os objetos ficam no runner.
+      - name: Rastrear o ASIO SDK nos executaveis
+        if: env.MODALIDADE == 'diagnostico'
+        run: |
+          $objetos = 'asio', 'asiodrivers', 'asiolist', 'combase', 'debugmessage', 'dllentry', 'helpers', 'register'
+          $rel = [Collections.Generic.List[string]]::new()
+          $rel.Add('Objetos compilados pela asio-sys:')
+          foreach ($o in Get-ChildItem target/release/build -Recurse -File -Include *.o, *.obj | Where-Object { $_.FullName -like '*asio-sys-*' } | Sort-Object Name) { $rel.Add("  $($o.Name)") }
+          foreach ($exe in 'opendj', 'opendj-plugin-host', 'opendj-studio') {
+            $rel.Add("${exe}: simbolos por objeto")
+            $mapa = @(Get-ChildItem . -Recurse -File -Include "$exe.map", "$($exe.Replace('-', '_')).map")
+            if ($mapa.Count -ne 1) { $rel.Add("  INCONCLUSIVO: $($mapa.Count) mapas"); continue }
+            $total = @{}
+            foreach ($l in [IO.File]::ReadLines($mapa[0].FullName)) {
+              if ($l -match 'asio' -and $l -match "[:\\/-](?<o>$($objetos -join '|'))\.o(bj)?\s*$") { $total[$Matches.o]++ }
+            }
+            foreach ($o in $objetos) { $rel.Add("  ${o}: $([int]$total[$o])") }
+            # O programa usa AsioDrivers: sem ela, a busca nao vale como prova.
+            if ($exe -ceq 'opendj' -and -not $total['asiodrivers']) { $rel.Add('  INCONCLUSIVO: asiodrivers nao foi achado') }
+          }
+          $rel | Tee-Object -FilePath "$env:RUNNER_TEMP/logs/asio-no-executavel.log"
+          exit 0
       # O script tambem gera o instalador, que nao e aproveitado.
       - name: Empacotar a versao portatil
         env:
@@ -236,7 +275,21 @@ jobs:
           Copy-Item "$env:RUNNER_TEMP/licencas" "$extra/licencas" -Recurse
           Compress-Archive -Path $extra -DestinationPath $feito -Update
           $licencas = Get-Content -Raw "$env:RUNNER_TEMP/licencas/RESUMO.json" -Encoding utf8 | ConvertFrom-Json
-          $entrega = $env:DISTRIBUICAO_APROVADA -ceq 'sim'
+          # O inventario tem de cobrir o que foi compilado e o que vai no pacote.
+          $conhecidas = @(Import-Csv "$env:RUNNER_TEMP/licencas/LISTA.csv" | ForEach-Object { "$($_.nome) $($_.versao)" })
+          $fora = @(Select-String -Path "$env:RUNNER_TEMP/logs/compilacao.log" -Pattern '^\s*Compiling (\S+) v(\S+)' |
+            ForEach-Object { "$($_.Matches[0].Groups[1].Value) $($_.Matches[0].Groups[2].Value)" } |
+            Sort-Object -Unique | Where-Object { $conhecidas -cnotcontains $_ })
+          Expand-Archive $feito -DestinationPath "$env:RUNNER_TEMP/conteudo"
+          $binarios = @(Get-ChildItem "$env:RUNNER_TEMP/conteudo" -Recurse -File -Include *.exe, *.dll | Sort-Object Name | ForEach-Object {
+            [ordered]@{ nome = $_.Name; bytes = $_.Length; versao = "$($_.VersionInfo.FileVersion)"; sha256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower() }
+          })
+          $fora += @($binarios | ForEach-Object { $_.nome } |
+            Where-Object { $_ -notin 'openDJ.exe', 'opendj-plugin-host.exe', 'opendj-studio.exe', 'dxcompiler.dll', 'dxil.dll' })
+          $completo = -not $fora.Count -and -not @($licencas.sem_texto_no_pacote).Count -and $licencas.no_pacote -gt 0
+          $aprovada = $env:DISTRIBUICAO_APROVADA -ceq 'sim'
+          if ($aprovada -and -not $completo) { throw "Distribuicao bloqueada: inventario de licencas incompleto. Fora da lista: $($fora -join ', ')" }
+          $entrega = $aprovada -and $env:MODALIDADE -ceq 'homologacao'
           if ($entrega) { Copy-Item $feito "$env:RUNNER_TEMP/saida/pacote.zip" }
           [ordered]@{
             repositorio     = $env:GITHUB_REPOSITORY
@@ -254,18 +307,21 @@ jobs:
             cargo_lock      = (Get-FileHash Cargo.lock -Algorithm SHA256).Hash.ToLower()
             asio_url        = $env:ASIO_URL
             asio_sha256     = $env:ASIO_OBTIDO
-            componentes     = $licencas.componentes
-            sem_texto_de_licenca = @($licencas.sem_texto)
+            licencas        = $licencas
+            fora_do_inventario = @($fora)
+            inventario_completo = $completo
+            binarios        = @($binarios)
             pacote_entregue = $entrega
             pacote_sha256   = (Get-FileHash $feito -Algorithm SHA256).Hash.ToLower()
             data_utc        = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-          } | ConvertTo-Json | Set-Content "$env:RUNNER_TEMP/saida/compilacao.json" -Encoding utf8
+          } | ConvertTo-Json -Depth 4 | Set-Content "$env:RUNNER_TEMP/saida/compilacao.json" -Encoding utf8
           exit 0
       # Todo artefato e publico, inclusive o intermediario.
       - name: Barrar binarios sem distribuicao aprovada
         run: |
           $extras = @(Get-ChildItem "$env:RUNNER_TEMP/saida" -Recurse -File -Force | Where-Object { $_.Name -cne 'compilacao.json' })
-          if ($env:DISTRIBUICAO_APROVADA -cne 'sim' -and $extras.Count) { throw "Envio barrado: $($extras.Name -join ', ')" }
+          $liberado = $env:DISTRIBUICAO_APROVADA -ceq 'sim' -and $env:MODALIDADE -ceq 'homologacao'
+          if (-not $liberado -and $extras.Count) { throw "Envio barrado: $($extras.Name -join ', ')" }
           exit 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -337,7 +393,7 @@ jobs:
           (& scripts/find-dxc.ps1) | Add-Content $env:GITHUB_PATH
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         # O cache guarda partes compiladas e pode ser lido por pull requests.
-        if: inputs.cache && env.DISTRIBUICAO_APROVADA == 'sim'
+        if: inputs.cache && inputs.modalidade == 'homologacao' && env.DISTRIBUICAO_APROVADA == 'sim'
         with:
           key: ${{ matrix.grupo }}-${{ env.IMAGE_VERSION }}
       # Cada comando comeca como "nao_executado" e so vira "aprovado" com
@@ -485,11 +541,13 @@ jobs:
           # Nao basta o que a compilacao declara: a aprovacao e conferida aqui.
           $sdkAprovado = $dados -and $env:ASIO_SHA256 -and $dados.asio_sha256 -ceq $env:ASIO_SHA256
           if ($dados -and -not $sdkAprovado) { $procedencia.Add('ASIO SDK diferente do aprovado') }
-          $distribuicao = $env:DISTRIBUICAO_APROVADA -ceq 'sim'
+          $pendencias = @("$env:PENDENCIAS_LICENCA".Trim() -split '\r?\n' | Where-Object { $_ })
+          if ($dados -and $dados.inventario_completo -ne $true) { $pendencias += 'inventario de licencas incompleto' }
+          $distribuicao = $env:DISTRIBUICAO_APROVADA -ceq 'sim' -and $env:MODALIDADE -ceq 'homologacao'
           if (-not $distribuicao -and (($dados -and $dados.pacote_entregue -ne $false) -or (Test-Path $origem))) {
             $procedencia.Add('binario recebido sem distribuicao aprovada')
           }
-          $entrega = $distribuicao -and $dados -and $dados.pacote_entregue -eq $true
+          $entrega = $distribuicao -and -not $pendencias.Count -and $dados -and $dados.pacote_entregue -eq $true
 
           $plano = @(if ($env:PLANO) { $env:PLANO | ConvertFrom-Json | ForEach-Object { $_ } })
           if ($env:MODALIDADE -eq 'homologacao') {
@@ -543,7 +601,8 @@ jobs:
             elseif ($procedencia.Count) { 'PROCEDENCIA-INVALIDA' }
             elseif ($testes -eq 'reprovados') { 'TESTES-REPROVADOS' }
             elseif ($res.Count -and $testes -ne 'aprovados') { 'TESTES-INCOMPLETOS' }
-            elseif ($env:MODALIDADE -eq 'diagnostico') { if ($entrega) { 'DIAGNOSTICO' } else { 'DIAGNOSTICO-SEM-PACOTE' } }
+            elseif ($env:MODALIDADE -eq 'diagnostico') { 'DIAGNOSTICO-SEM-PACOTE' }
+            elseif ($pendencias.Count -or -not $distribuicao) { 'LICENCAS-PENDENTES' }
             elseif ($env:MODALIDADE -eq 'homologacao' -and $testes -eq 'aprovados' -and $sdkAprovado -and $entrega) { 'CANDIDATO-HOMOLOGACAO' }
             else { 'TESTES-INCOMPLETOS' }
           $nome = "odj-$env:VERSAO-$($env:COMMIT.Substring(0, 8))-r$env:GITHUB_RUN_NUMBER.$env:GITHUB_RUN_ATTEMPT-$classe-windows-x64"
@@ -570,6 +629,10 @@ jobs:
             modalidade              = $env:MODALIDADE
             resultado_compilacao    = $compilacao
             resultado_testes        = $testes
+            licenciamento           = $(if ($dados -and -not $pendencias.Count) { 'sem_pendencias_registradas' } else { 'pendente' })
+            pendencias_licenca      = @($pendencias)
+            pacote_distribuivel     = [bool]($entrega -and $classe -ceq 'CANDIDATO-HOMOLOGACAO')
+            homologacao_pelo_usuario = 'nao_realizada'
             problemas_procedencia   = @($procedencia)
             testes_ausentes         = @($faltas)
             repositorio             = $env:GITHUB_REPOSITORY
@@ -591,9 +654,9 @@ jobs:
             arquivos                = $arquivos
           } | ConvertTo-Json -Depth 8 | Set-Content "$saida/MANIFESTO.json" -Encoding utf8
           $extras = @(Get-ChildItem $saida -Recurse -File -Force | Where-Object { $_.Name -cne 'MANIFESTO.json' })
-          if (-not $distribuicao -and $extras.Count) { throw "Envio barrado: $($extras.Name -join ', ')" }
+          if (-not $entrega -and $extras.Count) { throw "Envio barrado: $($extras.Name -join ', ')" }
           "classe=$classe", "nome=$nome" | Add-Content $env:GITHUB_OUTPUT
-          @("## $classe", '', "- Compilacao: $compilacao", "- Testes: $testes", "- Commit: $env:COMMIT", "- Artefato: $nome") +
+          @("## $classe", '', "- Compilacao: $compilacao", "- Testes: $testes", "- Pendencias de licenca: $($pendencias.Count)", "- Commit: $env:COMMIT", "- Artefato: $nome") +
             @($procedencia | ForEach-Object { "- Procedencia: $_" }) + @($faltas | ForEach-Object { "- Falta: $_" }) |
             Add-Content $env:GITHUB_STEP_SUMMARY
           exit 0
@@ -608,5 +671,5 @@ jobs:
         env:
           CLASSE: ${{ steps.final.outputs.classe }}
         run: |
-          if ($env:CLASSE -cnotin 'CANDIDATO-HOMOLOGACAO', 'DIAGNOSTICO', 'DIAGNOSTICO-SEM-PACOTE') { throw "Resultado nao aprovado: $env:CLASSE" }
+          if ($env:CLASSE -cnotin 'CANDIDATO-HOMOLOGACAO', 'DIAGNOSTICO-SEM-PACOTE') { throw "Resultado nao aprovado: $env:CLASSE" }
           exit 0
